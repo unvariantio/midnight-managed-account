@@ -12,7 +12,11 @@ library LimitKeys {
         WithdrawAssets,
         RepayAssets,
         CollateralAssetsIn,
-        CollateralAssetsOut
+        CollateralAssetsOut,
+        ExitLendUnits,
+        ExitLendAssetsOut,
+        RollUnits,
+        TokenRollUnits
     }
 
     function borrowUnits(bytes32 marketId) internal pure returns (bytes32) {
@@ -51,6 +55,27 @@ library LimitKeys {
 
     function repayAssets(bytes32 marketId) internal pure returns (bytes32) {
         return keccak256(abi.encode(LimitKind.RepayAssets, marketId));
+    }
+
+    function exitLendUnits(bytes32 marketId) internal pure returns (bytes32) {
+        return keccak256(abi.encode(LimitKind.ExitLendUnits, marketId));
+    }
+
+    function exitLendUnits(bytes32 marketId, address operator) internal pure returns (bytes32) {
+        return keccak256(abi.encode(LimitKind.ExitLendUnits, marketId, operator));
+    }
+
+    function exitLendAssetsOut(bytes32 marketId, address receiver) internal pure returns (bytes32) {
+        return keccak256(abi.encode(LimitKind.ExitLendAssetsOut, marketId, receiver));
+    }
+
+    /// @dev A configured directional pair authorizes refinancing into that specific market.
+    function rollUnits(bytes32 fromId, bytes32 toId) internal pure returns (bytes32) {
+        return keccak256(abi.encode(LimitKind.RollUnits, fromId, toId));
+    }
+
+    function tokenRollUnits(address loanToken) internal pure returns (bytes32) {
+        return keccak256(abi.encode(LimitKind.TokenRollUnits, loanToken));
     }
 
     /// @dev Per collateral token, since amounts of different tokens are not comparable.

@@ -4,6 +4,7 @@ pragma solidity 0.8.34;
 import {BaseTest, LLTV, LIQUIDATION_CURSOR} from "midnight/test/BaseTest.sol";
 import {Market, Offer, CollateralParams} from "midnight/src/interfaces/IMidnight.sol";
 import {MAX_TICK} from "midnight/src/libraries/TickLib.sol";
+import {ERC20Lib} from "midnight/src/periphery/libraries/ERC20Lib.sol";
 import {LimitKeys} from "../src/LimitKeys.sol";
 import {MidnightManagedAccount} from "../src/MidnightManagedAccount.sol";
 
@@ -44,9 +45,9 @@ abstract contract MMABase is BaseTest {
         midnight.setIsAuthorized(address(mma), true, owner);
 
         vm.startPrank(treasury);
-        loanToken.approve(address(mma), type(uint256).max);
-        collateralToken1.approve(address(mma), type(uint256).max);
-        collateralToken2.approve(address(mma), type(uint256).max);
+        ERC20Lib.safeApprove(address(loanToken), address(mma), type(uint256).max);
+        ERC20Lib.safeApprove(address(collateralToken1), address(mma), type(uint256).max);
+        ERC20Lib.safeApprove(address(collateralToken2), address(mma), type(uint256).max);
         vm.stopPrank();
 
         vm.startPrank(owner);
