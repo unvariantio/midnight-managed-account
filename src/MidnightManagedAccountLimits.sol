@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.34;
 
+import {WAD} from "midnight/src/libraries/ConstantsLib.sol";
+
 /// @notice Owner-managed configuration and linearly refilling limits for a Midnight Managed Account.
 /// @dev Limits are keyed by a `bytes32` derived in `LimitKeys`. A missing limit (zero `maxAmount`) denies
 /// consumption, so receiver-keyed limits double as receiver allowlists.
@@ -13,6 +15,12 @@ abstract contract MidnightManagedAccountLimits {
         bool enabled;
     }
 
+    /// @dev Independent of market enablement. A zero price disables credit sales.
+    struct ExitConfig {
+        uint64 minExitLendPrice;
+        bool exitBorrowEnabled;
+    }
+
     struct Limit {
         uint128 maxAmount;
         uint128 refillPerSecond;
@@ -23,6 +31,7 @@ abstract contract MidnightManagedAccountLimits {
     error InvalidOwner();
     error OnlyOwner();
     error OnlyOwnerOrFreezer();
+    error InvalidExitPrice();
     error LimitNotConfigured(bytes32 key);
     error LimitExceeded(bytes32 key, uint256 available, uint256 required);
 
@@ -32,6 +41,7 @@ abstract contract MidnightManagedAccountLimits {
     event SetMarketConfig(
         bytes32 indexed marketId, uint128 maxDebt, uint64 maxBorrowRate, uint64 minLendRate, bool enabled
     );
+    event SetExitConfig(bytes32 indexed marketId, uint64 minExitLendPrice, bool exitBorrowEnabled);
     event SetLimit(bytes32 indexed key, uint128 maxAmount, uint128 refillPerSecond, uint128 balance);
     event ConsumeLimit(bytes32 indexed key, uint256 amount, uint256 remaining);
 
@@ -42,6 +52,7 @@ abstract contract MidnightManagedAccountLimits {
     mapping(address operator => bool) public isOperator;
     mapping(address freezer => bool) public isFreezer;
     mapping(bytes32 marketId => MarketConfig) public marketConfig;
+    mapping(bytes32 marketId => ExitConfig) public exitConfig;
     mapping(bytes32 key => Limit) public limits;
 
     modifier onlyOwner() {
@@ -94,6 +105,13 @@ abstract contract MidnightManagedAccountLimits {
         emit SetMarketConfig(marketId, maxDebt, maxBorrowRate, minLendRate, enabled);
     }
 
+    /// @param minExitLendPrice Minimum loan assets per credit unit, scaled by WAD, net of settlement fees.
+    function setExitConfig(bytes32 marketId, uint64 minExitLendPrice, bool exitBorrowEnabled) external onlyOwner {
+        require(minExitLendPrice <= WAD, InvalidExitPrice());
+        exitConfig[marketId] = ExitConfig({minExitLendPrice: minExitLendPrice, exitBorrowEnabled: exitBorrowEnabled});
+        emit SetExitConfig(marketId, minExitLendPrice, exitBorrowEnabled);
+    }
+
     /// @dev A new limit starts full. Reconfiguring clamps the balance to the new maximum, so tightening never
     /// grants fresh capacity. To refill a limit, remove it (zero `maxAmount`) and set it again.
     function setLimit(bytes32 key, uint128 maxAmount, uint128 refillPerSecond) external onlyOwner {
@@ -107,7 +125,9 @@ abstract contract MidnightManagedAccountLimits {
 
         // forge-lint: disable-next-item(unsafe-typecast) startBalance <= maxAmount (uint128); timestamps fit uint64.
         limits[key] = Limit({
-            maxAmount: maxAmount, refillPerSecond: refillPerSecond, balance: uint128(startBalance),
+            maxAmount: maxAmount,
+            refillPerSecond: refillPerSecond,
+            balance: uint128(startBalance),
             lastUpdate: uint64(block.timestamp)
         });
         // forge-lint: disable-next-item(unsafe-typecast) startBalance <= maxAmount (uint128).
@@ -116,7 +136,8 @@ abstract contract MidnightManagedAccountLimits {
 
     function availableLimit(bytes32 key) public view returns (uint256) {
         Limit memory limit = limits[key];
-        uint256 refilled = uint256(limit.balance) + uint256(limit.refillPerSecond) * (block.timestamp - limit.lastUpdate);
+        uint256 refilled =
+            uint256(limit.balance) + uint256(limit.refillPerSecond) * (block.timestamp - limit.lastUpdate);
         return refilled < limit.maxAmount ? refilled : limit.maxAmount;
     }
 
