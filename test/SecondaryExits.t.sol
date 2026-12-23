@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.34;
 
-import {Offer} from "midnight/src/interfaces/IMidnight.sol";
+import {Market, Offer} from "midnight/src/interfaces/IMidnight.sol";
 import {WAD} from "midnight/src/libraries/ConstantsLib.sol";
 import {TickLib} from "midnight/src/libraries/TickLib.sol";
+import {ERC20Lib} from "midnight/src/periphery/libraries/ERC20Lib.sol";
 import {LimitKeys} from "../src/LimitKeys.sol";
 import {MidnightManagedAccount as MMA} from "../src/MidnightManagedAccount.sol";
 import {MidnightManagedAccountLimits as Limits} from "../src/MidnightManagedAccountLimits.sol";
@@ -17,6 +18,7 @@ contract SecondaryExitsTest is MMABase {
         _setExits(0.95e18, true);
         _setLimit(LimitKeys.exitLendUnits(marketId), SIZE, 0);
         _setLimit(LimitKeys.exitLendUnits(marketId, operator), SIZE, 0);
+        _setLimit(LimitKeys.tokenExitLendUnits(address(loanToken)), SIZE, 0);
         _setLimit(LimitKeys.exitLendAssetsOut(marketId, receiver), SIZE, 0);
         _setLimit(LimitKeys.repayAssets(marketId), SIZE, 0);
     }
@@ -74,6 +76,7 @@ contract SecondaryExitsTest is MMABase {
         assertEq(midnight.debt(marketId, owner), 0);
         assertEq(mma.availableLimit(LimitKeys.exitLendUnits(marketId)), 0);
         assertEq(mma.availableLimit(LimitKeys.exitLendUnits(marketId, operator)), 0);
+        assertEq(mma.availableLimit(LimitKeys.tokenExitLendUnits(address(loanToken))), 0);
         assertEq(mma.availableLimit(LimitKeys.exitLendAssetsOut(marketId, receiver)), SIZE - expected);
         assertEq(mma.availableLimit(LimitKeys.borrowUnits(marketId)), BIG);
     }
@@ -139,6 +142,38 @@ contract SecondaryExitsTest is MMABase {
         _borrow(SIZE / 2);
         _borrow(SIZE / 2);
         assertEq(midnight.debt(marketId, owner), SIZE);
+    }
+
+    function test_ExitLendTokenLimitSpansMarkets() public {
+        _prepareSale();
+        Market memory other = market;
+        other.maturity += 30 days;
+        bytes32 otherId = toId(other);
+        // The owner also lends directly in a second market of the same loan token.
+        collateralize(other, borrower, SIZE);
+        deal(address(loanToken), owner, SIZE);
+        vm.prank(owner);
+        ERC20Lib.safeApprove(address(loanToken), address(midnight), SIZE);
+        Offer memory offer = _sellOffer();
+        offer.market = other;
+        take(SIZE, owner, offer);
+        vm.prank(owner);
+        mma.setExitConfig(otherId, 0.95e18, false);
+        _setLimit(LimitKeys.exitLendUnits(otherId), SIZE, 0);
+        _setLimit(LimitKeys.exitLendUnits(otherId, operator), SIZE, 0);
+        _setLimit(LimitKeys.exitLendAssetsOut(otherId, receiver), SIZE, 0);
+
+        bytes32 token = LimitKeys.tokenExitLendUnits(address(loanToken));
+        offer = _buyOffer();
+        vm.prank(operator);
+        mma.exitLend(offer, "", SIZE / 2, receiver, 0);
+        offer.market = other;
+        vm.prank(operator);
+        vm.expectRevert(abi.encodeWithSelector(Limits.LimitExceeded.selector, token, SIZE / 2, SIZE / 2 + 1));
+        mma.exitLend(offer, "", SIZE / 2 + 1, receiver, 0);
+        vm.prank(operator);
+        mma.exitLend(offer, "", SIZE / 2, receiver, 0);
+        assertEq(mma.availableLimit(token), 0);
     }
 
     function test_ExitLendReceiverSlippageAndOperatorLimit() public {

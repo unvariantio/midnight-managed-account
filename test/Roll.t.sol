@@ -116,6 +116,24 @@ contract RollTest is MMABase {
         assertEq(midnight.debt(laterId, owner), SIZE);
     }
 
+    function test_RollRateCoversOnlyTheExtension() public {
+        _prepareRoll();
+        Offer memory offer = _offer();
+        uint256 units = uint256(SIZE).mulDivUp(WAD, TickLib.tickToPrice(offer.tick));
+        // Lowest rate that fits this price over the 60 day extension. Counting all 90 days, a lower rate would pass.
+        // forge-lint: disable-next-line(unsafe-typecast) the rate is far below 2^64.
+        uint64 rate = uint64((units - SIZE).mulDivUp(WAD, SIZE * (later.maturity - market.maturity)));
+        vm.prank(owner);
+        mma.setMarketConfig(laterId, BIG, rate - 1, 0, true);
+        vm.prank(operator);
+        vm.expectRevert(MMA.BorrowRateAboveLimit.selector);
+        mma.roll(market, offer, "", 0, BIG);
+        vm.prank(owner);
+        mma.setMarketConfig(laterId, BIG, rate, 0, true);
+        vm.prank(operator);
+        assertEq(mma.roll(market, offer, "", 0, BIG), units);
+    }
+
     function test_RollMapsCollateralByTokenAcrossIndices() public {
         collateralize(market, owner, 2 * SIZE, 1);
         deal(address(loanToken), lender, 3 * SIZE);
@@ -188,8 +206,13 @@ contract RollTest is MMABase {
         vm.expectRevert(MMA.DebtLimitExceeded.selector);
         mma.roll(market, _offer(), "", 0, BIG);
         _configure(laterId);
+        uint256 units = uint256(SIZE).mulDivUp(WAD, TickLib.tickToPrice(_offer().tick));
+        uint256 moved = midnight.collateral(marketId, owner, 0);
+        // The event reports the destination's total debt, which includes the existing debt.
+        vm.expectEmit(address(mma));
+        emit MMA.Roll(operator, marketId, laterId, SIZE, units, SIZE / 2 + units, _collateralToken(0), moved);
         vm.prank(operator);
-        uint256 units = mma.roll(market, _offer(), "", 0, BIG);
+        assertEq(mma.roll(market, _offer(), "", 0, BIG), units);
         assertEq(midnight.debt(laterId, owner), SIZE / 2 + units);
     }
 

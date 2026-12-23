@@ -31,7 +31,7 @@ Midnight trades units of face value. A borrower might receive 98 loan tokens now
 |---|---|---|
 | Open or increase debt | `borrow` | Face units per market, per market and operator, and per loan token across markets. Net proceeds per market and receiver |
 | Open or increase credit | `lend` | Assets spent per market, per market and operator, and per loan token across markets |
-| Sell existing credit | `exitLend` | Face units per market and per market and operator. Net proceeds per market and receiver |
+| Sell existing credit | `exitLend` | Face units per market, per market and operator, and per loan token across markets. Net proceeds per market and receiver |
 | Buy back existing debt | `exitBorrow` | Assets spent from the market's shared repayment limit |
 | Refinance the full debt | `roll` | Newly issued face units per directed market pair and per loan token across markets |
 | Redeem available credit at face value | `withdraw` | Assets per market and receiver |
@@ -49,8 +49,8 @@ Use `setMarketConfig(marketId, maxDebt, maxBorrowRate, minLendRate, enabled)` to
 
 The owner calls `setExitConfig(marketId, minExitLendPrice, exitBorrowEnabled)`. Both permissions default to off and remain independent of market enablement. This lets the owner disable new positions while keeping exits available. Both secondary trades require an unexpired market and a matching offer.
 
-- `exitLend` takes a buy offer and sells at most the owner's current credit after fees and losses. A price of `0.95e18` requires at least 95 loan tokens per 100 units sold, after settlement fees. Zero disables sales. The operator can specify a stricter `minAssetsOut`. Configure `exitLendUnits(id)`, `exitLendUnits(id, operator)` and `exitLendAssetsOut(id, receiver)`. Borrowing rates and buckets do not apply.
-- `exitBorrow` takes a sell offer for at most the outstanding debt. The treasury pays at most the lesser of the operator's `maxAssetsIn` and direct repayment at par, including fees. Enable the flag and configure `repayAssets(id)`. Buying back 100 units for 98 tokens consumes 98 of the same budget used by `repay`. Lending yield and lending buckets do not apply.
+- `exitLend` takes a buy offer and sells at most the owner's current credit after fees and losses. A price of `0.95e18` requires at least 95 loan tokens per 100 units sold, after settlement fees. Zero disables sales. The operator can specify a stricter `minAssetsOut`. Configure `exitLendUnits(id)`, `exitLendUnits(id, operator)`, `tokenExitLendUnits(loanToken)` and `exitLendAssetsOut(id, receiver)`. Borrowing rates and limits do not apply.
+- `exitBorrow` takes a sell offer for at most the outstanding debt. The treasury pays at most the lesser of the operator's `maxAssetsIn` and direct repayment at par, including fees. Enable the flag and configure `repayAssets(id)`. Buying back 100 units for 98 tokens consumes 98 of the same budget used by `repay`. Lending yield and lending limits do not apply.
 
 A minimum sale price bounds the discount to face value. It does not track a live market price or guarantee a buyer. Direct `withdraw` depends on available repaid liquidity. Direct `repay` requires treasury funding. Both remain available after maturity subject to their normal permissions.
 
@@ -59,10 +59,12 @@ A minimum sale price bounds the discount to face value. It does not track a live
 Use `roll(fromMarket, offer, ratifierData, toCollateralIndex, maxUnits)` to refinance all outstanding debt into a later, unexpired Midnight market. The source must have exactly one active collateral. Its token must match the selected destination collateral, even if the indices differ. Both markets must use the same loan token. The destination can have existing debt and must have no outstanding credit.
 
 1. Enable the destination with `setMarketConfig`. Review its oracle, collateral parameters, debt ceiling and maximum borrowing rate. The source can be disabled for new positions.
-2. Configure `rollUnits(fromId, toId)` to authorize that direction and `tokenRollUnits(loanToken)` to bound aggregate refinancing. Both limits charge the full new face debt. A configured route can be used immediately. Remove its limit to revoke it.
+2. Configure `rollUnits(fromId, toId)` to authorize that direction and `tokenRollUnits(loanToken)` to bound aggregate refinancing. Both limits charge the full new face debt and are shared by all operators. A configured route can be used immediately. Remove its limit to revoke it.
 3. Supply a buy offer with enough liquidity for the entire repayment. The operator's `maxUnits` caps the additional debt. At a net price of 0.98, refinancing 1,000,000 tokens requires about 1,020,408.16 new units, rounded up to token precision. Size the limits, debt ceiling and collateral accordingly.
 
 MMA calculates the units that yield exactly the source debt after fees and rounding. Midnight sends the proceeds to MMA. In `onSell`, MMA repays the source and moves all its collateral directly into the destination position. Midnight checks destination health before returning. Any failure reverts the entire transaction, including limit consumption.
+
+The rate check covers only the added time. It runs from the source maturity, or from now if the source has matured, to the destination maturity. A roll repays the source at face value, so rolling early pays interest twice for the rest of the source term. Early rolls therefore need a cheaper offer to pass.
 
 The operator cannot choose an external receiver. The roll uses no treasury allowance or ordinary borrow, repay or collateral budgets. It can still execute after source maturity if the debt remains, but unpaid debt is then exposed to liquidation. A roll requires a suitable offer and sufficient collateral.
 

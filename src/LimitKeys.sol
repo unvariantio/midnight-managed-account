@@ -16,7 +16,8 @@ library LimitKeys {
         ExitLendUnits,
         ExitLendAssetsOut,
         RollUnits,
-        TokenRollUnits
+        TokenRollUnits,
+        TokenExitLendUnits
     }
 
     function borrowUnits(bytes32 marketId) internal pure returns (bytes32) {
@@ -63,6 +64,11 @@ library LimitKeys {
 
     function exitLendUnits(bytes32 marketId, address operator) internal pure returns (bytes32) {
         return keccak256(abi.encode(LimitKind.ExitLendUnits, marketId, operator));
+    }
+
+    /// @dev Aggregated across all markets of the loan token.
+    function tokenExitLendUnits(address loanToken) internal pure returns (bytes32) {
+        return keccak256(abi.encode(LimitKind.TokenExitLendUnits, loanToken));
     }
 
     function exitLendAssetsOut(bytes32 marketId, address receiver) internal pure returns (bytes32) {

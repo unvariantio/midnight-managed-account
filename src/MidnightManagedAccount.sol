@@ -86,6 +86,7 @@ contract MidnightManagedAccount is MidnightManagedAccountLimits, IBuyCallback, I
         bytes32 indexed toId,
         uint256 repaid,
         uint256 newUnits,
+        uint256 debtAfter,
         address collateralToken,
         uint256 collateralAssets
     );
@@ -101,7 +102,7 @@ contract MidnightManagedAccount is MidnightManagedAccountLimits, IBuyCallback, I
     );
     event Sweep(address indexed token, address indexed receiver, uint256 amount);
 
-    address public immutable MIDNIGHT;
+    IMidnight public immutable MIDNIGHT;
 
     address public treasury;
 
@@ -136,7 +137,7 @@ contract MidnightManagedAccount is MidnightManagedAccountLimits, IBuyCallback, I
     }
 
     constructor(address owner, address midnight) MidnightManagedAccountLimits(owner) {
-        MIDNIGHT = midnight;
+        MIDNIGHT = IMidnight(midnight);
         treasury = owner;
         emit SetTreasury(owner);
     }
@@ -162,18 +163,18 @@ contract MidnightManagedAccount is MidnightManagedAccountLimits, IBuyCallback, I
         MarketConfig memory config = marketConfig[marketId];
         require(config.enabled, MarketNotEnabled());
         require(_currentCredit(offer.market, marketId) == 0, OutstandingCredit());
-        uint256 debtBefore = IMidnight(MIDNIGHT).debt(marketId, OWNER);
+        uint256 debtBefore = MIDNIGHT.debt(marketId, OWNER);
 
         _consumeLimit(LimitKeys.borrowUnits(marketId), units);
         _consumeLimit(LimitKeys.borrowUnits(marketId, msg.sender), units);
         _consumeLimit(LimitKeys.tokenBorrowUnits(offer.market.loanToken), units);
 
-        (buyerAssets, sellerAssets) =
-            IMidnight(MIDNIGHT).take(offer, ratifierData, units, OWNER, receiver, address(0), bytes(""));
+        (buyerAssets, sellerAssets) = MIDNIGHT.take(offer, ratifierData, units, OWNER, receiver, address(0), "");
 
         require(sellerAssets > 0 && sellerAssets >= minAssetsOut, InsufficientAssetsOut());
 
-        uint256 debtAfter = _checkBorrow(marketId, config, offer.market.maturity, debtBefore, units, sellerAssets);
+        uint256 debtAfter =
+            _checkBorrow(marketId, config, offer.market.maturity - block.timestamp, debtBefore, units, sellerAssets);
 
         _consumeLimit(LimitKeys.borrowAssetsOut(marketId, receiver), sellerAssets);
 
@@ -193,12 +194,12 @@ contract MidnightManagedAccount is MidnightManagedAccountLimits, IBuyCallback, I
         MarketConfig memory config = marketConfig[marketId];
         require(config.enabled, MarketNotEnabled());
 
-        require(IMidnight(MIDNIGHT).debt(marketId, OWNER) == 0, OutstandingDebt());
+        require(MIDNIGHT.debt(marketId, OWNER) == 0, OutstandingDebt());
         uint256 creditBefore = _currentCredit(offer.market, marketId);
 
         uint256 pendingFee;
         (buyerAssets, sellerAssets, pendingFee) = _buy(offer, ratifierData, marketId, units, maxAssetsIn);
-        require(IMidnight(MIDNIGHT).credit(marketId, OWNER) == creditBefore + units, UnexpectedPosition());
+        require(MIDNIGHT.credit(marketId, OWNER) == creditBefore + units, UnexpectedPosition());
 
         // Rate floor on net proceeds: units - pendingFee >= assets * (1 + minLendRate * timeToMaturity).
         uint256 interestFactor = uint256(config.minLendRate) * (offer.market.maturity - block.timestamp);
@@ -221,23 +222,24 @@ contract MidnightManagedAccount is MidnightManagedAccountLimits, IBuyCallback, I
     ) external operate returns (uint256 buyerAssets, uint256 sellerAssets) {
         require(offer.buy, InvalidOfferSide());
         require(offer.market.maturity > block.timestamp, MarketMatured());
-        bytes32 id = IdLib.toId(offer.market);
-        uint256 price = exitConfig[id].minExitLendPrice;
+        bytes32 marketId = IdLib.toId(offer.market);
+        uint256 price = exitConfig[marketId].minExitLendPrice;
         require(price != 0, ExitNotEnabled());
-        uint256 creditBefore = _currentCredit(offer.market, id);
+        uint256 creditBefore = _currentCredit(offer.market, marketId);
         require(units > 0 && units <= creditBefore, InvalidExitUnits());
 
-        _consumeLimit(LimitKeys.exitLendUnits(id), units);
-        _consumeLimit(LimitKeys.exitLendUnits(id, msg.sender), units);
-        IMidnight midnight = IMidnight(MIDNIGHT);
-        (buyerAssets, sellerAssets) = midnight.take(offer, ratifierData, units, OWNER, receiver, address(0), "");
+        _consumeLimit(LimitKeys.exitLendUnits(marketId), units);
+        _consumeLimit(LimitKeys.exitLendUnits(marketId, msg.sender), units);
+        _consumeLimit(LimitKeys.tokenExitLendUnits(offer.market.loanToken), units);
+        (buyerAssets, sellerAssets) = MIDNIGHT.take(offer, ratifierData, units, OWNER, receiver, address(0), "");
         require(sellerAssets >= minAssetsOut, InsufficientAssetsOut());
         require(sellerAssets >= units.mulDivUp(price, WAD), ExitPriceBelowLimit());
         require(
-            midnight.debt(id, OWNER) == 0 && midnight.credit(id, OWNER) == creditBefore - units, UnexpectedPosition()
+            MIDNIGHT.debt(marketId, OWNER) == 0 && MIDNIGHT.credit(marketId, OWNER) == creditBefore - units,
+            UnexpectedPosition()
         );
-        _consumeLimit(LimitKeys.exitLendAssetsOut(id, receiver), sellerAssets);
-        emit ExitLend(msg.sender, id, receiver, units, sellerAssets);
+        _consumeLimit(LimitKeys.exitLendAssetsOut(marketId, receiver), sellerAssets);
+        emit ExitLend(msg.sender, marketId, receiver, units, sellerAssets);
     }
 
     /// @notice Buy back existing debt for at most its direct repayment cost, even while paused.
@@ -248,16 +250,18 @@ contract MidnightManagedAccount is MidnightManagedAccountLimits, IBuyCallback, I
     {
         require(!offer.buy, InvalidOfferSide());
         require(offer.market.maturity > block.timestamp, MarketMatured());
-        bytes32 id = IdLib.toId(offer.market);
-        require(exitConfig[id].exitBorrowEnabled, ExitNotEnabled());
-        IMidnight midnight = IMidnight(MIDNIGHT);
-        uint256 debtBefore = midnight.debt(id, OWNER);
+        bytes32 marketId = IdLib.toId(offer.market);
+        require(exitConfig[marketId].exitBorrowEnabled, ExitNotEnabled());
+        uint256 debtBefore = MIDNIGHT.debt(marketId, OWNER);
         require(units > 0 && units <= debtBefore, InvalidExitUnits());
 
-        (buyerAssets, sellerAssets,) = _buy(offer, ratifierData, id, units, units.min(maxAssetsIn));
-        require(midnight.debt(id, OWNER) == debtBefore - units && midnight.credit(id, OWNER) == 0, UnexpectedPosition());
-        _consumeLimit(LimitKeys.repayAssets(id), buyerAssets);
-        emit ExitBorrow(msg.sender, id, units, buyerAssets);
+        (buyerAssets, sellerAssets,) = _buy(offer, ratifierData, marketId, units, units.min(maxAssetsIn));
+        require(
+            MIDNIGHT.debt(marketId, OWNER) == debtBefore - units && MIDNIGHT.credit(marketId, OWNER) == 0,
+            UnexpectedPosition()
+        );
+        _consumeLimit(LimitKeys.repayAssets(marketId), buyerAssets);
+        emit ExitBorrow(msg.sender, marketId, units, buyerAssets);
     }
 
     /// @notice Refinance the full source debt into a later maturity, moving its single active collateral.
@@ -280,38 +284,40 @@ contract MidnightManagedAccount is MidnightManagedAccountLimits, IBuyCallback, I
         MarketConfig memory config = marketConfig[toId];
         require(config.enabled, MarketNotEnabled());
 
-        IMidnight midnight = IMidnight(MIDNIGHT);
         require(
-            !midnight.liquidationLocked(fromId, OWNER) && !midnight.liquidationLocked(toId, OWNER), PositionLocked()
+            !MIDNIGHT.liquidationLocked(fromId, OWNER) && !MIDNIGHT.liquidationLocked(toId, OWNER), PositionLocked()
         );
-        uint256 repaid = midnight.debt(fromId, OWNER);
+        uint256 repaid = MIDNIGHT.debt(fromId, OWNER);
         require(repaid > 0, NoDebt());
         require(_currentCredit(toMarket, toId) == 0, OutstandingCredit());
-        uint256 debtBefore = midnight.debt(toId, OWNER);
+        uint256 debtBefore = MIDNIGHT.debt(toId, OWNER);
 
         RollCollateral memory collateral = _rollCollateral(fromId, fromMarket, toMarket, toCollateralIndex);
 
         // Initialize settlement fees before quoting the exact proceeds, even on a new market.
-        midnight.touchMarket(toMarket);
-        units = TakeAmountsLib.sellerAssetsToUnits(MIDNIGHT, toId, offer, repaid);
+        MIDNIGHT.touchMarket(toMarket);
+        units = TakeAmountsLib.sellerAssetsToUnits(address(MIDNIGHT), toId, offer, repaid);
         require(units <= maxUnits, ExcessiveRollUnits());
         _consumeLimit(LimitKeys.rollUnits(fromId, toId), units);
         _consumeLimit(LimitKeys.tokenRollUnits(toMarket.loanToken), units);
 
         bytes memory data = abi.encode(fromMarket, collateral);
         expectedRollHash = keccak256(abi.encode(toId, repaid, units, data));
-        midnight.take(offer, ratifierData, units, OWNER, address(this), address(this), data);
+        MIDNIGHT.take(offer, ratifierData, units, OWNER, address(this), address(this), data);
         require(expectedRollHash == bytes32(0), PaymentNotConsumed());
         require(
-            midnight.debt(fromId, OWNER) == 0 && midnight.collateralBitmap(fromId, OWNER) == 0, UnexpectedPosition()
+            MIDNIGHT.debt(fromId, OWNER) == 0 && MIDNIGHT.collateralBitmap(fromId, OWNER) == 0, UnexpectedPosition()
         );
-        _checkBorrow(toId, config, toMarket.maturity, debtBefore, units, repaid);
+        // Repaying the source early forfeits its remaining term, so the rate covers only the extension.
+        uint256 start = block.timestamp > fromMarket.maturity ? block.timestamp : fromMarket.maturity;
+        uint256 debtAfter = _checkBorrow(toId, config, toMarket.maturity - start, debtBefore, units, repaid);
         emit Roll(
             msg.sender,
             fromId,
             toId,
             repaid,
             units,
+            debtAfter,
             toMarket.collateralParams[toCollateralIndex].token,
             collateral.assets
         );
@@ -321,7 +327,7 @@ contract MidnightManagedAccount is MidnightManagedAccountLimits, IBuyCallback, I
         bytes32 marketId = IdLib.toId(market);
 
         _consumeLimit(LimitKeys.withdrawAssets(marketId, receiver), units);
-        IMidnight(MIDNIGHT).withdraw(market, units, OWNER, receiver);
+        MIDNIGHT.withdraw(market, units, OWNER, receiver);
 
         emit Withdraw(msg.sender, marketId, receiver, units);
     }
@@ -333,7 +339,7 @@ contract MidnightManagedAccount is MidnightManagedAccountLimits, IBuyCallback, I
 
         _expectPayment(PaymentKind.Repay, marketId, units, units);
 
-        IMidnight(MIDNIGHT).repay(market, units, OWNER, address(this), bytes(""));
+        MIDNIGHT.repay(market, units, OWNER, address(this), "");
 
         _assertConsumed();
 
@@ -351,7 +357,7 @@ contract MidnightManagedAccount is MidnightManagedAccountLimits, IBuyCallback, I
         _consumeLimit(LimitKeys.collateralAssetsIn(marketId, token), assets);
 
         _fundMidnight(token, assets);
-        IMidnight(MIDNIGHT).supplyCollateral(market, collateralIndex, assets, OWNER);
+        MIDNIGHT.supplyCollateral(market, collateralIndex, assets, OWNER);
 
         emit SupplyCollateral(msg.sender, marketId, collateralIndex, assets);
     }
@@ -364,7 +370,7 @@ contract MidnightManagedAccount is MidnightManagedAccountLimits, IBuyCallback, I
         address token = market.collateralParams[collateralIndex].token;
 
         _consumeLimit(LimitKeys.collateralAssetsOut(marketId, token, receiver), assets);
-        IMidnight(MIDNIGHT).withdrawCollateral(market, collateralIndex, assets, OWNER, receiver);
+        MIDNIGHT.withdrawCollateral(market, collateralIndex, assets, OWNER, receiver);
 
         emit WithdrawCollateral(msg.sender, marketId, receiver, collateralIndex, assets);
     }
@@ -396,7 +402,7 @@ contract MidnightManagedAccount is MidnightManagedAccountLimits, IBuyCallback, I
         address receiver,
         bytes memory data
     ) external returns (bytes32) {
-        require(msg.sender == MIDNIGHT, OnlyMidnight());
+        require(msg.sender == address(MIDNIGHT), OnlyMidnight());
         require(
             seller == OWNER && receiver == address(this) && pendingFeeDecrease == 0 && expectedRollHash != bytes32(0)
                 && expectedRollHash == keccak256(abi.encode(id, sellerAssets, units, data)),
@@ -405,12 +411,11 @@ contract MidnightManagedAccount is MidnightManagedAccountLimits, IBuyCallback, I
         expectedRollHash = bytes32(0);
 
         (Market memory fromMarket, RollCollateral memory collateral) = abi.decode(data, (Market, RollCollateral));
-        IMidnight midnight = IMidnight(MIDNIGHT);
         _approveMidnight(market.loanToken, sellerAssets);
-        midnight.repay(fromMarket, sellerAssets, OWNER, address(0), "");
-        midnight.withdrawCollateral(fromMarket, collateral.fromIndex, collateral.assets, OWNER, address(this));
+        MIDNIGHT.repay(fromMarket, sellerAssets, OWNER, address(0), "");
+        MIDNIGHT.withdrawCollateral(fromMarket, collateral.fromIndex, collateral.assets, OWNER, address(this));
         _approveMidnight(market.collateralParams[collateral.toIndex].token, collateral.assets);
-        midnight.supplyCollateral(market, collateral.toIndex, collateral.assets, OWNER);
+        MIDNIGHT.supplyCollateral(market, collateral.toIndex, collateral.assets, OWNER);
         return CALLBACK_SUCCESS;
     }
 
@@ -434,8 +439,7 @@ contract MidnightManagedAccount is MidnightManagedAccountLimits, IBuyCallback, I
         view
         returns (RollCollateral memory collateral)
     {
-        IMidnight midnight = IMidnight(MIDNIGHT);
-        uint128 bitmap = midnight.collateralBitmap(fromId, OWNER);
+        uint128 bitmap = MIDNIGHT.collateralBitmap(fromId, OWNER);
         require(UtilsLib.countBits(bitmap) == 1, InvalidRollCollateral());
         collateral.fromIndex = UtilsLib.msb(bitmap);
         collateral.toIndex = toIndex;
@@ -444,26 +448,27 @@ contract MidnightManagedAccount is MidnightManagedAccountLimits, IBuyCallback, I
                 && fromMarket.collateralParams[collateral.fromIndex].token == toMarket.collateralParams[toIndex].token,
             InvalidRollCollateral()
         );
-        collateral.assets = midnight.collateral(fromId, OWNER, collateral.fromIndex);
+        collateral.assets = MIDNIGHT.collateral(fromId, OWNER, collateral.fromIndex);
     }
 
     /// @dev Midnight applies accrued fees and losses before netting a trade against the owner's credit.
     function _currentCredit(Market memory market, bytes32 id) internal view returns (uint256) {
-        (uint128 credit,,) = IMidnight(MIDNIGHT).updatePositionView(market, id, OWNER);
+        (uint128 credit,,) = MIDNIGHT.updatePositionView(market, id, OWNER);
         return credit;
     }
 
+    /// @param duration Seconds over which the new debt is charged at most `maxBorrowRate`.
     function _checkBorrow(
         bytes32 id,
         MarketConfig memory config,
-        uint256 maturity,
+        uint256 duration,
         uint256 debtBefore,
         uint256 units,
         uint256 sellerAssets
     ) internal view returns (uint256 debtAfter) {
-        uint256 interestFactor = uint256(config.maxBorrowRate) * (maturity - block.timestamp);
+        uint256 interestFactor = uint256(config.maxBorrowRate) * duration;
         require(units <= sellerAssets + sellerAssets.mulDivDown(interestFactor, WAD), BorrowRateAboveLimit());
-        debtAfter = IMidnight(MIDNIGHT).debt(id, OWNER);
+        debtAfter = MIDNIGHT.debt(id, OWNER);
         require(debtAfter == debtBefore + units, UnexpectedPosition());
         require(debtAfter <= config.maxDebt, DebtLimitExceeded());
     }
@@ -473,8 +478,7 @@ contract MidnightManagedAccount is MidnightManagedAccountLimits, IBuyCallback, I
         returns (uint256 buyerAssets, uint256 sellerAssets, uint256 pendingFee)
     {
         _expectPayment(PaymentKind.Buy, id, maxAssetsIn, units);
-        (buyerAssets, sellerAssets) =
-            IMidnight(MIDNIGHT).take(offer, ratifierData, units, OWNER, address(0), address(this), "");
+        (buyerAssets, sellerAssets) = MIDNIGHT.take(offer, ratifierData, units, OWNER, address(0), address(this), "");
         _assertConsumed();
         pendingFee = buyPendingFee;
         buyPendingFee = 0;
@@ -491,7 +495,7 @@ contract MidnightManagedAccount is MidnightManagedAccountLimits, IBuyCallback, I
     function _consumeExpectation(PaymentKind kind, bytes32 id, address account, uint256 assets, uint256 units)
         internal
     {
-        require(msg.sender == MIDNIGHT, OnlyMidnight());
+        require(msg.sender == address(MIDNIGHT), OnlyMidnight());
         require(
             expectedPayment == kind && id == expectedMarketId && account == OWNER && units == expectedUnits,
             UnexpectedCallback()
@@ -511,7 +515,8 @@ contract MidnightManagedAccount is MidnightManagedAccountLimits, IBuyCallback, I
 
     /// @dev Midnight pulls the whole approval within the same call, leaving no residual allowance.
     function _approveMidnight(address token, uint256 amount) internal {
-        (bool success, bytes memory returndata) = token.call(abi.encodeCall(IERC20Approve.approve, (MIDNIGHT, amount)));
+        (bool success, bytes memory returndata) =
+            token.call(abi.encodeCall(IERC20Approve.approve, (address(MIDNIGHT), amount)));
         require(success && (returndata.length == 0 || abi.decode(returndata, (bool))), ApproveFailed());
     }
 }
